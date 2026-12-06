@@ -82,7 +82,7 @@ body {
 }
 
 /* ===== SCREENS ===== */
-.screen { display: none; min-height: 100dvh; }
+.screen { display: none; min-height: 100vh; min-height: 100dvh; }
 .screen.active { display: flex; flex-direction: column; }
 
 /* ===== LOADING ===== */
@@ -889,6 +889,7 @@ textarea.input { resize: none; min-height: 80px; }
   width: 100%;
   max-width: 420px;
   margin: 0 auto;
+  max-height: 88vh;
   max-height: 88dvh;
   background: var(--bg2);
   border-radius: var(--radius) var(--radius) 0 0;
@@ -1989,7 +1990,10 @@ async function _pushDBToSupabase() {
       if (remote && remote.length > 0 && remote[0].data && remote[0].data.appointments) {
         const remoteAppts = remote[0].data.appointments;
         const localAppts = APP.db.appointments;
-        const merged = [...localAppts];
+        // FIX: una cita ya sincronizada que falta en remoto se eliminó en otro dispositivo
+        // (checkDailyReset del barbero): no volver a subirla. Mismo criterio que clients/oohRequests.
+        const _remoteApptIdSet = new Set(remoteAppts.map(ra => ra && ra.id));
+        const merged = localAppts.filter(la => _remoteApptIdSet.has(la.id) || !_wasSyncedAndRemoved('appointments', la.id));
         const CLOSED_STATUSES = ['done','late','no-show','cancelled'];
         // FIX: base de la última sincronización por id de cita. Si la copia local de una cita no
         // ha cambiado desde entonces, gana la remota (mismo criterio que cutHistory y los campos
@@ -2068,7 +2072,10 @@ async function _pushDBToSupabase() {
           const localNotifs = APP.db.notifications || [];
           const localIds = new Set(localNotifs.map(n => n.id));
           const onlyRemote = remoteData.notifications.filter(n => !localIds.has(n.id) && !_wasSyncedAndRemoved('notifications', n.id));
-          APP.db.notifications = [...localNotifs, ...onlyRemote];
+          // FIX: una notificación ya sincronizada que falta en remoto se eliminó en otro dispositivo
+          // (alerta borrada, reapertura, cliente eliminado...): no volver a subirla.
+          const _remoteNotifIds = new Set(remoteData.notifications.map(n => n && n.id));
+          APP.db.notifications = [...localNotifs.filter(n => _remoteNotifIds.has(n.id) || !_wasSyncedAndRemoved('notifications', n.id)), ...onlyRemote];
         }
 
         if (Array.isArray(remoteData.oohRequests)) {
@@ -2124,6 +2131,16 @@ async function _pushDBToSupabase() {
           // (p.ej. una suscripción registrada/renovada en otro dispositivo).
           const _localSubs = APP.db.pushSubscriptions || {};
           APP.db.pushSubscriptions = { ...remoteData.pushSubscriptions, ..._localSubs };
+          // FIX: si la suscripción local no ha cambiado desde la última sincronización, gana la
+          // remota (renovada en otro dispositivo) y, si ya no está en remoto, se borró allí (410 o
+          // "Restablecer"). Antes la copia local atrasada siempre pisaba la remota.
+          let _subsBase = null;
+          try { const _rs = _lastSyncedData && _lastSyncedData.get('pushSubscriptions'); const _ps = _rs ? JSON.parse(_rs) : null; if (_ps && typeof _ps === 'object') _subsBase = _ps; } catch(e) {}
+          if (_subsBase) Object.keys(_localSubs).forEach(k => {
+            if (!(k in _subsBase) || JSON.stringify(_localSubs[k]) !== JSON.stringify(_subsBase[k])) return;
+            if (k in remoteData.pushSubscriptions) APP.db.pushSubscriptions[k] = remoteData.pushSubscriptions[k];
+            else delete APP.db.pushSubscriptions[k];
+          });
           _intentionallyRemovedPushSubs.forEach(k => { if (!_localSubs[k]) delete APP.db.pushSubscriptions[k]; });
         }
 
@@ -2133,8 +2150,14 @@ async function _pushDBToSupabase() {
         // sin que nadie lo pidiera. Unión de remoto+local: nunca se pierde un bloqueo.
         if (Array.isArray(remoteData.blockedDays)) {
           const localBlocked = APP.db.blockedDays || [];
+          // FIX: un día que estaba bloqueado en la última sincronización y ya no lo está en remoto
+          // se desbloqueó en otro dispositivo: no volver a bloquearlo desde la copia local atrasada.
+          let _bdBase = null;
+          try { const _rb = _lastSyncedData && _lastSyncedData.get('blockedDays'); const _pb = _rb ? JSON.parse(_rb) : null; if (Array.isArray(_pb)) _bdBase = new Set(_pb); } catch(e) {}
+          const _remoteBlocked = new Set(remoteData.blockedDays);
           APP.db.blockedDays = [...new Set([...remoteData.blockedDays, ...localBlocked])]
-            .filter(d => !_intentionallyUnblockedDays.has(d));
+            .filter(d => !_intentionallyUnblockedDays.has(d))
+            .filter(d => _remoteBlocked.has(d) || !(_bdBase && _bdBase.has(d)));
         }
 
         if (Array.isArray(remoteData.clients)) {
@@ -3583,7 +3606,9 @@ function exportData() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'barberbook_backup_' + new Date().toISOString().slice(0,10) + '.json';
+  // FIX: fecha local (todayStr) en vez de UTC: entre las 00:00 y la 01:00/02:00 (hora de
+  // España) toISOString() daba el día anterior y el archivo salía con la fecha equivocada.
+  a.download = 'barberbook_backup_' + todayStr() + '.json';
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
@@ -3743,6 +3768,12 @@ async function resetAllData() {
     showToast('⚠️ No se pudo confirmar el borrado en el servidor. Comprueba la conexión e inténtalo de nuevo.', 'error');
     return;
   }
+  // FIX: las citas activas tienen avisos programados en el servidor (late_checks_pending y
+  // reminders_pending) que no viven en barberbook_db: vaciar la base no los borraba y seguían
+  // saliendo pushes ("¿Llegó X?", "Recordatorio: tienes cita mañana") de citas ya borradas.
+  // Mismo borrado que hacen el resto de cancelaciones. Se espera a que terminen antes de recargar.
+  const _apptsWithPush = (APP.db.appointments || []).filter(a => a && a.id && ['pending','confirmed'].includes(a.status));
+  await Promise.all(_apptsWithPush.map(a => Promise.all([_cancelLateCheckPush(a.id), _cancelReminderPush(a.id)])));
   // Only remove BarberBook keys — don't nuke other apps sharing the same origin
   // FIX: borrar también la marca de cambios sin subir y la base de sincronización; si no,
   // al recargar loadDB() volvería a subir la copia antigua y desharía el borrado.
@@ -4180,7 +4211,9 @@ function renderHome() {
     const total = myAppts.length;
     const carouselId = 'apptCarousel';
     // Build all cards
-    let cards = myAppts.map((appt, i) => buildApptCard(appt, i === 0)).join('');
+    // FIX: con 2+ citas este map no se usaba (el carrusel vuelve a llamar a buildApptCard) y
+    // cada llamada arranca su propio contador: había dos setInterval por tarjeta.
+    let cards = total === 1 ? buildApptCard(myAppts[0], true) : '';
     if (total === 1) {
       nextHtml = cards;
     } else {
@@ -4592,7 +4625,8 @@ function renderAdminAgenda() {
   const date = parseDate(dateStr);
   const dow = date.getDay();
   const sched = APP.db.schedule[dow];
-  const slots = sched ? generateSlots(sched.start, sched.end, APP.db.slotDuration || 45) : [];
+  // FIX: un día cerrado (open:false) conserva start/end, así que generaba huecos "Libre" falsos.
+  const slots = (sched && sched.open) ? generateSlots(sched.start, sched.end, APP.db.slotDuration || 45) : [];
   const dayAppts = APP.db.appointments.filter(a => a.date === dateStr && ['pending','confirmed','done','late','no-show'].includes(a.status));
   // Also include archived cuts from cutHistory (past days after daily reset)
   const archivedDayEntries = [];
@@ -4632,10 +4666,13 @@ function renderAdminAgenda() {
     <button class="cal-nav-btn" style="width:40px;height:40px;font-size:1.1rem" onclick="adminNavDay(1)" aria-label="Día siguiente">›</button>
   </div>`;
 
-  if (slots.length === 0) {
-    html += `<div class="empty-state"><div class="empty-icon">🚫</div><div class="empty-text">Día no laborable</div></div>`;
+  // Vista "Día no laborable" solo si no hay citas que ella no sabe mostrar (realizadas, archivadas
+  // o normales que quedaron fuera al cerrar el día): esas siguen yendo a la lista de abajo.
+  if (slots.length === 0 && dayAppts.every(a => a.note && a.note.includes('Fuera de horario') && ['pending','confirmed'].includes(a.status))) {
     // Still show OOH appointments that may exist on this non-working day
     const oohAppts = dayAppts.filter(a => a.note && a.note.includes('Fuera de horario') && ['pending','confirmed'].includes(a.status));
+    // Día cerrado: si hay citas fuera de horario se muestran solo ellas; si no, el aviso de día no laborable.
+    if (oohAppts.length === 0) html += `<div class="empty-state"><div class="empty-icon">🚫</div><div class="empty-text">Día no laborable</div></div>`;
     if (oohAppts.length > 0) {
       html += `<div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">`;
       oohAppts.forEach(appt => {
@@ -4698,11 +4735,14 @@ function renderAdminAgenda() {
           </div>
         </div>`;
       }
-      return;
+      // FIX: acceptOOH() no comprueba solapes, así que puede haber una cita normal a la misma
+      // hora que la fuera de horario. Antes este return la ocultaba de la Agenda; ahora solo se
+      // sale si no hay ninguna cita normal en ese hueco.
+      if (!dayAppts.some(a => a.time === slot && !(a.note && a.note.includes('Fuera de horario')))) return;
     }
-    // Regular scheduled slot
-    const appt = dayAppts.find(a => a.time === slot && ['pending','confirmed'].includes(a.status));
-    const doneApptEntry = dayAppts.find(a => a.time === slot && ['done','late','no-show'].includes(a.status));
+    // Regular scheduled slot (excluye las fuera de horario, ya pintadas arriba)
+    const appt = dayAppts.find(a => a.time === slot && !(a.note && a.note.includes('Fuera de horario')) && ['pending','confirmed'].includes(a.status));
+    const doneApptEntry = dayAppts.find(a => a.time === slot && !(a.note && a.note.includes('Fuera de horario')) && ['done','late','no-show'].includes(a.status));
     if (appt) {
       html += `<div style="display:flex;align-items:center;gap:12px;padding:12px 14px;background:#1a1206;border:1px solid var(--gold);border-radius:10px">
         <div style="font-family:'Courier New',monospace;font-weight:700;color:var(--gold);font-size:0.9rem;min-width:46px">${slot}</div>
@@ -4711,7 +4751,7 @@ function renderAdminAgenda() {
           <span class="pill pill-gold" style="margin-top:2px">Reservada</span>
         </div>
         <div style="display:flex;gap:6px">
-          ${_viewerMode || isPastSlot ? '' : `<button class="btn btn-ghost btn-sm" style="width:auto;padding:4px 10px;font-size:0.75rem;border-color:var(--border2);color:var(--text2)" onclick="confirmBlockSlot('${dateStr}','${slot}')">Bloquear</button>`}
+          ${_viewerMode || isPastSlot || oohAppt ? '' : `<button class="btn btn-ghost btn-sm" style="width:auto;padding:4px 10px;font-size:0.75rem;border-color:var(--border2);color:var(--text2)" onclick="confirmBlockSlot('${dateStr}','${slot}')">Bloquear</button>`}
         </div>
       </div>`;
     } else if (doneApptEntry) {
@@ -5328,7 +5368,10 @@ function renderTimeSlots() {
     let ideal = null;
     if (slots.length === 3) {
       const [s1, s2, s3] = slots;
-      const n = taken.length;
+      // FIX: contar solo las citas que ocupan uno de estos 3 huecos. `taken` incluye cualquier cita
+      // activa del día (p.ej. una fuera de horario a otra hora): n no cuadraba con t(0..2) y no
+      // se recomendaba ningún hueco.
+      const n = slots.filter(s => takenSet.has(s)).length;
       if (n === 0) { ideal = s1; }
       else if (n === 1) {
         if (t(0)) ideal = s2;
@@ -5384,6 +5427,26 @@ function renderTimeSlots() {
     const idealIdx = friSatTable[takenKey];
     const ideal = (idealIdx !== undefined && !takenSet.has(slots[idealIdx])) ? slots[idealIdx] : null;
     if (ideal) preferredSlots.add(ideal);
+    else if (free.length > 0) {
+      // FIX: la tabla solo cubre 6 huecos (el horario por defecto del viernes genera 7) y dos de sus
+      // entradas ('1,3,4,5' y '0,1,3,4,5') apuntan a un hueco ya ocupado: en esos casos no se
+      // recomendaba ninguno. Se usa la misma regla dinámica que lunes-jueves.
+      let bestScore = -1, best = null;
+      free.forEach(s => {
+        const idx = slots.indexOf(s);
+        let distLeft = idx + 1;
+        for (let i = idx - 1; i >= 0; i--) {
+          if (takenSet.has(slots[i])) { distLeft = idx - i; break; }
+        }
+        let distRight = slots.length - idx;
+        for (let i = idx + 1; i < slots.length; i++) {
+          if (takenSet.has(slots[i])) { distRight = i - idx; break; }
+        }
+        const score = Math.min(distLeft, distRight);
+        if (score > bestScore) { bestScore = score; best = s; }
+      });
+      if (best) preferredSlots.add(best);
+    }
 
   } else {
     // Sunday or other: earliest available
@@ -5858,7 +5921,7 @@ function submitOOH() {
   const req = { id: uid(), clientId: APP.currentUser.id, clientName: APP.currentUser.name, date, time, note, status:'pending' };
   APP.db.oohRequests.push(req);
   _markOOHUnsynced(req);
-  addNotif('admin', `🕐 Solicitud fuera de horario: <strong>${getAdminName(APP.currentUser.id, APP.currentUser.phone) || APP.currentUser.name}</strong> — ${date === todayStr() ? '<strong style="color:var(--blue)">(HOY)</strong> ' : date === formatDate(new Date(Date.now()+86400000)) ? '<strong style="color:var(--gold)">(MAÑANA)</strong> ' : ''}${formatDateHuman(date)} a las ${time}`, 'ooh', req.id);
+  addNotif('admin', `🕐 Solicitud fuera de horario: <strong>${getAdminName(APP.currentUser.id, APP.currentUser.phone) || APP.currentUser.name}</strong> — ${date === todayStr() ? '<strong style="color:var(--blue)">(HOY)</strong> ' : date === formatDate(new Date(new Date().setDate(new Date().getDate()+1))) ? '<strong style="color:var(--gold)">(MAÑANA)</strong> ' : ''}${formatDateHuman(date)} a las ${time}`, 'ooh', req.id);
   saveDB();
   closeModal();
   showToast('Solicitud enviada. Espera confirmación.', 'info');
@@ -6672,6 +6735,11 @@ function confirmDoneAppt(id) {
   }
   addNotif(appt.clientId, `✂️ Tu cita del ${formatDateHuman(appt.date)} a las ${appt.time} ha sido marcada como <strong>realizada</strong>. ¡Gracias y hasta la próxima!`);
   saveDB();
+  // FIX: si se marca realizada antes de los 10 min (o antes del día), el aviso programado en el
+  // servidor seguía activo y llegaba igualmente "¿Llegó X?" (y el recordatorio 24h al cliente)
+  // para una cita ya cerrada. lateCheckAnswer() ya los cancela; aquí faltaba.
+  _cancelLateCheckPush(id);
+  _cancelReminderPush(id);
   showToast('Cita marcada como realizada ✓', 'success');
   navigate('appointments');
 }
@@ -6855,6 +6923,13 @@ function confirmManualAddCut(date, time, clientId, isPast, isOOH) {
     : `📅 Se te ha añadido una cita el ${formatDateHuman(date)} a las ${time}.`;
   addNotif(client.id, msg);
   saveDB();
+  // FIX: una cita futura añadida a mano no programaba los avisos del servidor (retraso a los
+  // 10 min y recordatorio 24h), a diferencia de las reservadas (_onBookingConfirmed) y de las
+  // fuera de horario aceptadas (acceptOOH). Misma llamada que acceptOOH().
+  if (!isPast) {
+    _scheduleLateCheckPush(appt);
+    _scheduleReminderPush(appt);
+  }
   showToast(`${isPast ? 'Corte' : 'Cita'} de ${name} añadido ✓`, 'success');
   navigate('appointments');
 }
@@ -6925,7 +7000,6 @@ function renderProfile() {
       <button class="btn btn-ghost" onclick="logout()">Cerrar sesión</button>
       <div id="pushStatus" style="margin-top:8px"></div>
       <button class="btn btn-ghost" style="margin-top:8px;border-color:var(--gold);color:var(--gold)" onclick="registerPush()">🔔 Activar notificaciones push</button>
-      <button class="btn btn-ghost" style="margin-top:8px;border-color:var(--red);color:var(--red)" onclick="confirmResetAll()">🗑️ Borrar todos los datos</button>
     </div>`;
   }
 
@@ -7208,10 +7282,11 @@ function renderAdmin() {
   </div>
 
   <!-- BLOCKED DAYS MANAGEMENT -->
-  ${(APP.db.blockedDays && APP.db.blockedDays.length) ? (() => {
+  ${(() => {
+    // Solo días futuros (los pasados ya no afectan a nada), en un desplegable cerrado por defecto.
     const _today = todayStr();
-    const _future = APP.db.blockedDays.slice().sort().filter(d => d >= _today);
-    const _past   = APP.db.blockedDays.slice().sort().reverse().filter(d => d < _today);
+    const _future = (APP.db.blockedDays || []).slice().sort().filter(d => d >= _today);
+    if (!_future.length) return '';
     const _rowHtml = d => `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)">
         <span style="font-family:'Courier New',monospace;font-size:0.85rem;color:var(--red)">${d.split('-').reverse().join('-')}</span>
@@ -7219,25 +7294,20 @@ function renderAdmin() {
       </div>`;
     return `
     <div class="section-label" style="margin-top:20px">🚫 Días bloqueados</div>
-    <div class="card">
-      ${_future.length ? `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <span style="font-size:0.75rem;font-weight:700;color:var(--text3);letter-spacing:0.06em;text-transform:uppercase">Futuros</span>
+    <div class="card" style="padding:0">
+      <div onclick="toggleBlockedDaysList()" role="button" tabindex="0" aria-expanded="${_blockedDaysOpen ? 'true' : 'false'}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}"
+        style="display:flex;align-items:center;justify-content:space-between;padding:14px 16px;cursor:pointer;user-select:none">
+        <span style="font-size:0.85rem;font-weight:600">Próximos días bloqueados <span style="color:var(--text3);font-weight:400">(${_future.length})</span></span>
+        <span id="blockedDaysArrow" style="color:var(--text3);font-size:0.8rem;display:inline-block;transition:transform 0.2s;transform:rotate(${_blockedDaysOpen ? '180' : '0'}deg)">▼</span>
+      </div>
+      <div id="blockedDaysList" style="display:${_blockedDaysOpen ? 'block' : 'none'};padding:0 16px 14px;border-top:1px solid var(--border)">
+        <div style="display:flex;justify-content:flex-end;margin:10px 0 4px">
           <button class="btn btn-ghost btn-sm" style="border-color:var(--green);color:var(--green);width:auto" onclick="confirmUnblockFuture()">✅ Habilitar todos</button>
         </div>
         ${_future.map(_rowHtml).join('')}
-      ` : '<div style="font-size:0.82rem;color:var(--text3);padding:6px 0">No hay días futuros bloqueados</div>'}
-      ${_past.length ? `
-        <div style="margin-top:12px">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-            <button onclick="this.parentElement.nextElementSibling.style.display=this.parentElement.nextElementSibling.style.display==='none'?'block':'none';this._open=!this._open;this.textContent=(this._open?'▾':'▸')+' Pasados (${_past.length})';"
-              style="background:none;border:none;color:var(--text3);font-size:0.78rem;cursor:pointer;padding:4px 0">▸ Pasados (${_past.length})</button>
-            <button class="btn btn-ghost btn-sm" style="border-color:var(--red);color:var(--red);width:auto;font-size:0.7rem;padding:2px 8px" onclick="confirmUnblockPast()">🗑️ Eliminar todos</button>
-          </div>
-          <div style="display:none">${_past.map(_rowHtml).join('')}</div>
-        </div>` : ''}
+      </div>
     </div>`;
-  })() : ''}
+  })()}
 
   <!-- LATE CHECK (manual) -->
   <div class="section-label" style="margin-top:20px">⏰ Hoy — Comprobar retrasos</div>
@@ -7245,6 +7315,16 @@ function renderAdmin() {
     ${renderTodayAppts()}
   </div>
   `;
+}
+
+// Estado del desplegable "Días bloqueados" (se conserva aunque el panel se vuelva a pintar).
+let _blockedDaysOpen = false;
+function toggleBlockedDaysList() {
+  _blockedDaysOpen = !_blockedDaysOpen;
+  const list = document.getElementById('blockedDaysList');
+  const arr = document.getElementById('blockedDaysArrow');
+  if (list) list.style.display = _blockedDaysOpen ? 'block' : 'none';
+  if (arr) { arr.style.transform = 'rotate(' + (_blockedDaysOpen ? '180' : '0') + 'deg)'; const h = arr.parentElement; if (h) h.setAttribute('aria-expanded', _blockedDaysOpen ? 'true' : 'false'); }
 }
 
 function getClientLastCut(c) {
@@ -8381,7 +8461,7 @@ function applyManualFine(clientId) {
     </div>
     <div style="display:flex;gap:10px">
       <button class="btn btn-ghost" style="flex:1" onclick="closeModal()">Cancelar</button>
-      <button class="btn btn-red" style="flex:1" onclick="(function(){var _a=parseInt(document.getElementById('manualFineAmount').value,10)||5;closeModal();confirmApplyManualFine('${clientId}',_a);})()">Aplicar multa</button>
+      <button class="btn btn-red" style="flex:1" onclick="(function(){var _a=parseInt(document.getElementById('manualFineAmount').value,10)||0;closeModal();confirmApplyManualFine('${clientId}',_a);})()">Aplicar multa</button>
     </div>
   `);
 }
@@ -8443,7 +8523,7 @@ function initAdminSchedule() {
     const s = APP.db.schedule[i];
     const _open = (i in _scheduleDraftOpen) ? _scheduleDraftOpen[i] : s.open;
     html += `<div class="day-row" id="dayRow${i}">
-      <div class="day-toggle ${_open?'on':''}" onclick="toggleDay(${i})" id="dayToggle${i}" aria-label="Abrir o cerrar ${days[i]}"${_KBD_BTN}></div>
+      <div class="day-toggle ${_open?'on':''}" onclick="toggleDay(${i})" id="dayToggle${i}" aria-label="Abrir o cerrar ${days[i]}" aria-pressed="${_open?'true':'false'}"${_KBD_BTN}></div>
       <div class="day-name">${days[i]}</div>
       <div class="day-hours" id="dayHours${i}" style="${_open?'':'display:none'}">
         ${makeTimeSelect('dayStart'+i, s.start)}
@@ -8469,6 +8549,7 @@ function toggleDay(i) {
   const toggle = document.getElementById('dayToggle'+i);
   const hours = document.getElementById('dayHours'+i);
   toggle.classList.toggle('on', _isOpen);
+  toggle.setAttribute('aria-pressed', _isOpen ? 'true' : 'false');
   hours.style.display = _isOpen ? 'flex' : 'none';
   // FIX: show unsaved indicator so admin knows to tap "Guardar horario"
   const saveBtn = document.getElementById('saveScheduleBtn');
@@ -10557,6 +10638,14 @@ function closeModal(e) {
     if (window._cancelTick) { clearInterval(window._cancelTick); window._cancelTick = null; }
   }
 }
+// FIX accesibilidad: varios modales (Notificaciones, Todas las alertas, detalle de ganancias,
+// selección de cliente, calendarios...) no tienen botón de cerrar; solo se cerraban tocando el
+// fondo. Con teclado no había forma de cerrarlos. Escape hace lo mismo que tocar el fondo.
+document.addEventListener('keydown', function(e) {
+  if (e.key !== 'Escape') return;
+  const modal = document.getElementById('modal');
+  if (modal && modal.classList.contains('open')) closeModal();
+});
 
 function showEarningsDetail(type) {
   const titles = { normal: '✂️ Cortes normales', ooh: '🕐 Fuera de horario', fines: '💸 Multas cobradas', tips: '🎁 Propinas' };
@@ -10766,8 +10855,16 @@ function formatNotifMsg(msg) {
   // This must happen BEFORE TAG_RE splits the string, because if the href value contains "<",
   // TAG_RE cuts the tag short and leaves the href value unmatched by subsequent regexes.
   const _SAFE_SCHEMES = ['https','http','mailto','tel',''];
+  // FIX XSS: el navegador decodifica las referencias de carácter del href (&#106; &#x6A; &colon;...)
+  // antes de usarlo. Sin decodificar, "&#106;&#97;...&#116;:alert(1)" daba esquema '' (permitido)
+  // y el enlace ejecutaba javascript: al pulsarlo. El esquema se comprueba sobre el valor decodificado.
+  const _hrefScheme = (v) => {
+    let dec = v;
+    try { const _ta = document.createElement('textarea'); _ta.innerHTML = v; dec = _ta.value; } catch(e) {}
+    return dec.trim().toLowerCase().split(':')[0].replace(/[^a-z]/g, '');
+  };
   const _presanitized = msg.replace(/(\shref\s*=\s*")([^"]*?)(")/gi, (m, pre, val, post) => {
-    const scheme = val.trim().toLowerCase().split(':')[0].replace(/[^a-z]/g, '');
+    const scheme = _hrefScheme(val);
     return _SAFE_SCHEMES.includes(scheme) ? m : '';
   });
   // Allowed tags: strong, br, span, div, a (with href only), /strong, /span, /div, /a
@@ -10797,8 +10894,7 @@ function formatNotifMsg(msg) {
     if (_tn === 'a') {
       const hrefRaw = p.match(/\shref="([^"]*)"/i);
       if (hrefRaw) {
-        const val = hrefRaw[1].trim().toLowerCase();
-        const scheme = val.split(':')[0].replace(/[^a-z]/g, ''); // solo letras
+        const scheme = _hrefScheme(hrefRaw[1]); // solo letras, sobre el valor decodificado
         const safeschemes = ['https', 'http', 'mailto', 'tel', ''];
         if (safeschemes.includes(scheme)) rebuilt += ' href="' + hrefRaw[1] + '"';
       }
