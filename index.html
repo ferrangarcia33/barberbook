@@ -1407,7 +1407,11 @@ async function sbFetch(path, options = {}) {
       return null;
     }
     if (res.status === 204) return {};
-    return res.json().catch(() => ({}));
+    // FIX: si la descarga se corta a mitad, res.json() fallaba y se devolvía {} como si todo hubiera
+    // ido bien: _pushDBToSupabase() lo interpretaba como "no hay fila" y subía la copia local entera
+    // sin fusionar. Solo una respuesta vacía es {}; un cuerpo cortado o ilegible es un fallo (null).
+    const _bodyTxt = await res.text();
+    return _bodyTxt ? JSON.parse(_bodyTxt) : {};
   } catch(e) {
     clearTimeout(timeoutId);
     _clearSlowToast();
@@ -1747,6 +1751,10 @@ function _restoreUnsyncedOOH(remoteArr) {
 // Sin esto, la unión remoto+local resucitaba cualquier borrado (clientes eliminados,
 // citas archivadas, notificaciones/solicitudes eliminadas). null = sin base fiable → unión.
 let _lastSyncedIds = null;
+// FIX: true si checkDailyReset() quitó citas pasadas solo de la memoria de este dispositivo (cliente).
+// Obliga al siguiente guardado a leer y fusionar la base remota aunque nadie más haya guardado; si no,
+// se subía la lista recortada y esas citas se borraban del servidor sin archivar.
+let _apptsTrimmedLocally = false;
 function _snapshotSyncedIds(db) {
   const ids = arr => new Set((Array.isArray(arr) ? arr : []).map(x => x && x.id));
   return {
@@ -1794,7 +1802,7 @@ function _persistSyncBase() {
     _idbSet('barberbook_sync_base', JSON.stringify({ fines: [..._lastSyncedFines], data: [..._lastSyncedData] })).catch(() => {});
   } catch(e) {}
 }
-async function _restoreSyncBase() {
+async function _restoreSyncBase(hadUnsynced) {
   try {
     const raw = await _idbGet('barberbook_sync_base');
     // FIX: sin base guardada (aparato que venía de la versión antigua), tomar la copia
@@ -1807,10 +1815,27 @@ async function _restoreSyncBase() {
     }
     const p = JSON.parse(raw);
     if (Array.isArray(p.fines)) _lastSyncedFines = new Map(p.fines);
-    if (Array.isArray(p.data)) _lastSyncedData = new Map(p.data);
+    if (Array.isArray(p.data)) {
+      _lastSyncedData = new Map(p.data);
+      // FIX: recuperar también los ids sincronizados. Con _lastSyncedIds a null la fusión no podía saber
+      // que un elemento se había eliminado y lo volvía a subir (p.ej. un cliente ya borrado).
+      const _base = {};
+      ['appointments','notifications','oohRequests','swapRequests','clients'].forEach(k => {
+        _base[k] = _lastSyncedData.has(k) ? JSON.parse(_lastSyncedData.get(k)) : [];
+      });
+      const _ids = _snapshotSyncedIds(_base);
+      const _localIds = _snapshotSyncedIds(APP.db);
+      // Lo que falta en la copia local solo cuenta como "borrado aquí" si esa copia tenía cambios sin
+      // subir; si no, puede ser simplemente más antigua que la base. Las citas nunca (ver checkDailyReset).
+      Object.keys(_ids).forEach(k => {
+        if (hadUnsynced && k !== 'appointments') return;
+        _ids[k] = new Set([..._ids[k]].filter(id => _localIds[k].has(id)));
+      });
+      _lastSyncedIds = _ids;
+    }
   } catch(e) {}
 }
-const _SPECIAL_MERGE_KEYS = new Set(['appointments','notifications','oohRequests','swapRequests','pushSubscriptions','blockedDays','clients','finesPaidStandalone','tipsStandalone']);
+const _SPECIAL_MERGE_KEYS = new Set(['appointments','notifications','oohRequests','swapRequests','pushSubscriptions','blockedDays','clients','finesPaidStandalone','tipsStandalone','cancelWaitlist']);
 function _snapshotSyncedData(db) {
   const m = new Map();
   if (db && typeof db === 'object') {
@@ -1911,6 +1936,20 @@ function _fineClearedRemotely(lc, rc) {
   return typeof base === 'number' && base > 0 && (lc.fineAmount || 0) === base;
 }
 
+// FIX: importe cuando ambos lados tienen multa pendiente. Tomar siempre el mayor deshacía una rebaja
+// (p.ej. 10€ → 5€ al corregir "llegó tarde" a "realizada"): los demás dispositivos conservaban 10€ y al
+// guardar los volvían a subir. Gana el lado que ha cambiado desde la última sincronización; si han
+// cambiado los dos, o no hay base, el mayor (como antes).
+function _mergedFineAmount(lc, rc) {
+  const l = lc.fineAmount || 0, r = rc.fineAmount || 0;
+  const base = _lastSyncedFines ? _lastSyncedFines.get(lc.id) : undefined;
+  if (typeof base === 'number' && base > 0) {
+    if (l === base) return r;
+    if (r === base) return l;
+  }
+  return Math.max(l, r);
+}
+
 function saveDB() {
   if (_resetInProgress) return;
   // Show syncing indicator
@@ -1971,7 +2010,7 @@ async function _pushDBToSupabase() {
       });
       if (_preHead === null) throw new Error('Lectura remota fallida');
       const _preTs = (Array.isArray(_preHead) && _preHead[0]) ? _preHead[0].updated_at : null;
-      const remote = (_preTs && _lastRemoteUpdatedAt && _preTs === _lastRemoteUpdatedAt)
+      const remote = (!_apptsTrimmedLocally && _preTs && _lastRemoteUpdatedAt && _preTs === _lastRemoteUpdatedAt)
         ? [{ updated_at: _preTs }]
         : await sbFetch('/rest/v1/barberbook_db?id=eq.main&select=data,updated_at', {
             headers: { 'Accept': 'application/json' },
@@ -2026,6 +2065,7 @@ async function _pushDBToSupabase() {
           }
         });
         APP.db.appointments = merged;
+        _apptsTrimmedLocally = false; // la lista vuelve a estar completa
         // FIX: reserva doble. La unión de arriba conservaba a la vez la reserva hecha aquí (aún sin
         // subir) y la que otro dispositivo ya había guardado en el mismo hueco (o del mismo cliente
         // ese día), y se subían las dos. Mismo criterio que _restoreUnsyncedAppts(): gana la que ya
@@ -2172,14 +2212,13 @@ async function _pushDBToSupabase() {
             const rc = remoteClientsById.get(lc.id);
             if (!rc) return lc;
             const merged2 = { ...lc };
-            // Multas: si ambos lados tienen multa pendiente, se toma el importe más alto
-            // (nunca se "pierde" una multa aplicada en otro dispositivo simultáneamente).
+            // Multas: si ambos lados tienen multa pendiente, ver _mergedFineAmount().
             // FIX: si el local ya ha limpiado la multa (pendingFine=false), respetamos esa
             // decisión — no restauramos desde remoto. Esto cubre el caso en que el admin
             // aprueba/cancela la multa: local queda en 0, remoto aún tiene el valor anterior,
             // y el merge antiguo lo restauraba incorrectamente.
-            if (lc.pendingFine && rc.pendingFine && (rc.fineAmount || 0) > (merged2.fineAmount || 0)) {
-              merged2.fineAmount = rc.fineAmount;
+            if (lc.pendingFine && rc.pendingFine) {
+              merged2.fineAmount = _mergedFineAmount(lc, rc);
             }
             // FIX: si local NO tiene la multa pero remoto sí, y aquí no se ha cancelado/
             // aprobado explícitamente en esta sesión, es que este dispositivo aún no la
@@ -2245,6 +2284,23 @@ async function _pushDBToSupabase() {
           APP.db[k] = [...keptLocal, ...onlyRemote];
         });
 
+        // FIX: lista de "avisarme si se cancela" — unión por id. La escriben todos los clientes: si dos
+        // pedían aviso casi a la vez, el que guardaba después subía su lista entera y borraba al otro.
+        // Los que estaban en la última sincronización y faltan en un lado se quitaron ahí: no re-añadir.
+        if (Array.isArray(remoteData.cancelWaitlist)) {
+          const loc = Array.isArray(APP.db.cancelWaitlist) ? APP.db.cancelWaitlist : [];
+          let baseArr = null;
+          try { baseArr = _lastSyncedData && _lastSyncedData.has('cancelWaitlist') ? JSON.parse(_lastSyncedData.get('cancelWaitlist')) : null; } catch(e) {}
+          const baseById = new Map((Array.isArray(baseArr) ? baseArr : []).map(w => [w.id, JSON.stringify(w)]));
+          const remById = new Map(remoteData.cancelWaitlist.map(w => [w.id, w]));
+          const locIds = new Set(loc.map(w => w.id));
+          APP.db.cancelWaitlist = [
+            ...loc.filter(w => remById.has(w.id) || !baseById.has(w.id))
+              .map(w => (remById.has(w.id) && baseById.get(w.id) === JSON.stringify(w)) ? remById.get(w.id) : w),
+            ...remoteData.cancelWaitlist.filter(w => !locIds.has(w.id) && !baseById.has(w.id))
+          ];
+        }
+
         // FIX: resto de claves — si este dispositivo no las ha modificado desde la última
         // sincronización, prevalece el valor remoto (no revertir cambios de otro dispositivo).
         if (_lastSyncedData) {
@@ -2287,6 +2343,9 @@ async function _pushDBToSupabase() {
     (APP.db.clients || []).forEach(c => { if (c && Array.isArray(c.cutHistory)) c.cutHistory = _dedupeCutHistory(c.cutHistory); });
     const _writtenFines = _snapshotSyncedFines(APP.db.clients);
     const _writtenData = _snapshotSyncedData(APP.db);
+    // La copia local debe incluir lo recién fusionado antes de que quede como base de sincronización
+    // (ver _restoreSyncBase: lo que esté en la base y falte en la copia se toma por borrado aquí).
+    if (!_resetInProgress) try { localStorage.setItem('barberbook_db_backup', JSON.stringify(APP.db)); } catch(e) {}
     if (_expectedRemoteTs) {
       // select=updated_at: el servidor devuelve solo la fecha en vez de toda la base
       // (antes la base completa viajaba de vuelta en cada guardado).
@@ -2483,7 +2542,7 @@ async function loadDB() {
   // lo que haya en el servidor. Antes se cargaba el servidor y esos cambios se perdían.
   let _hadUnsynced = false;
   try { _hadUnsynced = localStorage.getItem('barberbook_unsynced') === '1'; } catch(e) {}
-  if (_hadUnsynced && await _tryLoadLocalBackup()) {
+  if (_hadUnsynced && await _tryLoadLocalBackup(true)) {
     saveDB();
     // FIX: este return se saltaba la restauración de sesión del final de loadDB() y el
     // usuario aparecía en la pantalla de login aunque su sesión seguía guardada.
@@ -2618,7 +2677,7 @@ async function loadDB() {
   }
 }
 
-async function _tryLoadLocalBackup() {
+async function _tryLoadLocalBackup(hadUnsynced) {
   // Helper: safely merges a parsed backup into APP.db, ensuring all arrays exist
   function _safeApplyBackup(parsed) {
     if (parsed.schedule) {
@@ -2654,7 +2713,7 @@ async function _tryLoadLocalBackup() {
       if (parsed && (parsed.adminPin || (Array.isArray(parsed.clients) && parsed.clients.length > 0))) {
         console.warn('Supabase unavailable — loaded from localStorage backup');
         _safeApplyBackup(parsed);
-        await _restoreSyncBase();
+        await _restoreSyncBase(hadUnsynced);
         // Mark _lastRemoteUpdatedAt as null so the first successful sync always applies
         // remote data (instead of being skipped as "not newer than last push").
         _lastRemoteUpdatedAt = null;
@@ -2673,7 +2732,7 @@ async function _tryLoadLocalBackup() {
       if (parsed && (parsed.adminPin || (Array.isArray(parsed.clients) && parsed.clients.length > 0))) {
         console.warn('Supabase unavailable — loaded from IndexedDB backup');
         _safeApplyBackup(parsed);
-        await _restoreSyncBase();
+        await _restoreSyncBase(hadUnsynced);
         _lastRemoteUpdatedAt = null; // allow next successful sync to apply fresh remote data
         // Restore to localStorage so subsequent access is fast
         try { localStorage.setItem('barberbook_db_backup', raw); } catch(e) {}
@@ -4324,6 +4383,8 @@ function renderBookStep() {
 const _KBD_BTN = ` role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}"`;
 
 function renderCalendar() {
+  // Vista resumen anual de ganancias (solo barbero): se entra pulsando el nombre del mes.
+  if (APP.isAdmin && bookState.yearView) return _renderYearEarnings();
   const now = new Date();
   const y = bookState.calYear, m = bookState.calMonth;
   const firstDay = (new Date(y,m,1).getDay() + 6) % 7; // Monday-first
@@ -4337,7 +4398,7 @@ function renderCalendar() {
 
   let html = `<div class="cal-nav">
     <div class="cal-nav-btn" onclick="calNav(-1)"${_KBD_BTN} aria-label="Mes anterior">‹</div>
-    <div class="cal-month">${months[m].toUpperCase()} ${y}</div>
+    <div class="cal-month"${APP.isAdmin ? ` onclick="toggleYearView()"${_KBD_BTN} aria-label="Ver ganancias de cada mes" style="cursor:pointer"` : ''}>${months[m].toUpperCase()} ${y}</div>
     <div class="cal-nav-btn" onclick="calNav(1)"${_KBD_BTN} aria-label="Mes siguiente">›</div>
   </div>
   <div class="calendar-grid">`;
@@ -4595,6 +4656,115 @@ function renderCalendar() {
     </div>`;
   }
   return html;
+}
+
+// =============================================
+// RESUMEN ANUAL DE GANANCIAS (solo barbero)
+// Mismas reglas que "Dinero ganado este mes" de renderCalendar(): cortes realizados/llegó tarde
+// (citas actuales + cutHistory sin contar dos veces la misma cita), multas incluidas en el corte,
+// multas cobradas aparte y propinas.
+// =============================================
+function _monthEarnings(y, m) {
+  let total = 0, cuts = 0;
+  // Desglose con los mismos apartados que "Dinero ganado este mes" (lo usa el resumen del año)
+  const b = { normal: 0, nNormal: 0, ooh: 0, nOOH: 0, fines: 0, nFines: 0, tips: 0, nTips: 0 };
+  const inMonth = ds => { if (!ds) return false; const d = parseDate(ds); return d.getFullYear() === y && d.getMonth() === m; };
+  const addCut = x => {
+    const isOOH = !!(x.note && x.note.includes('Fuera de horario'));
+    const bd = _moneyCutBreakdown(isOOH, x.amountPaid, x.bookedPrice, x.note, x.date);
+    total += bd.basePrice + bd.fineInCut;
+    cuts++;
+    if (isOOH) { b.ooh += bd.basePrice; b.nOOH++; } else { b.normal += bd.basePrice; b.nNormal++; }
+    if (bd.fineInCut > 0) { b.fines += bd.fineInCut; b.nFines++; }
+  };
+  const appts = (APP.db.appointments || []).filter(a => ['done','late'].includes(a.status) && inMonth(a.date));
+  const counted = new Set(appts.map(a => a.id));
+  appts.forEach(addCut);
+  (APP.db.clients || []).forEach(c => {
+    (c.cutHistory || []).forEach(h => {
+      if (!h || !['done','late'].includes(h.status)) return;
+      if (counted.has(h.apptId)) return;
+      if (!inMonth(h.date)) return;
+      addCut(h);
+    });
+  });
+  (APP.db.finesPaidStandalone || []).forEach(f => { if (f && inMonth(f.date)) { total += (f.amount || 0); b.fines += (f.amount || 0); b.nFines++; } });
+  (APP.db.tipsStandalone || []).forEach(t => { if (t && inMonth(t.date)) { total += (t.amount || 0); b.tips += (t.amount || 0); b.nTips++; } });
+  return { total: Math.round(total * 100) / 100, cuts, b };
+}
+
+function _renderYearEarnings() {
+  const y = bookState.calYear;
+  const months = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
+  const now = new Date();
+  let yearTotal = 0, yearCuts = 0;
+  const yb = { normal: 0, nNormal: 0, ooh: 0, nOOH: 0, fines: 0, nFines: 0, tips: 0, nTips: 0 };
+  let html = `<div class="cal-nav">
+    <div class="cal-nav-btn" onclick="yearNav(-1)"${_KBD_BTN} aria-label="Año anterior">‹</div>
+    <div class="cal-month" onclick="toggleYearView()"${_KBD_BTN} aria-label="Volver al calendario" style="cursor:pointer">${y}</div>
+    <div class="cal-nav-btn" onclick="yearNav(1)"${_KBD_BTN} aria-label="Año siguiente">›</div>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:16px">`;
+  for (let m = 0; m < 12; m++) {
+    const e = _monthEarnings(y, m);
+    yearTotal += e.total; yearCuts += e.cuts;
+    Object.keys(yb).forEach(k => { yb[k] += e.b[k]; });
+    const isCurrent = y === now.getFullYear() && m === now.getMonth();
+    const isSel = m === bookState.calMonth;
+    html += `<div onclick="openMonthFromYear(${m})"${_KBD_BTN} aria-label="${months[m]} ${y}: ${_fmtTipEuro(e.total)} euros"
+      style="cursor:pointer;background:var(--card);border:${isCurrent ? '2px solid var(--gold)' : '1px solid ' + (isSel ? 'var(--border2)' : 'var(--border)')};border-radius:10px;padding:10px 6px;text-align:center">
+      <div style="font-size:0.68rem;letter-spacing:0.1em;text-transform:uppercase;color:${isCurrent ? 'var(--gold)' : 'var(--text3)'};font-family:var(--font-mono)">${months[m].slice(0,3)}</div>
+      <div style="font-family:var(--font-display);font-size:1.05rem;font-weight:700;margin-top:4px;color:${e.total > 0 ? 'var(--green)' : 'var(--text3)'}">${_fmtTipEuro(e.total)}€</div>
+      <div style="font-size:0.65rem;color:var(--text3);margin-top:2px;font-family:var(--font-mono)">✂️ ${e.cuts}</div>
+    </div>`;
+  }
+  const open = !!bookState.yearSummaryOpen;
+  const row = (label, count, amount, color, last) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0${last ? '' : ';border-bottom:1px solid var(--border)'}">
+        <div style="font-size:0.82rem;color:${color}">${label} <span style="opacity:0.7;font-family:'Courier New',monospace;font-size:0.75rem">(${count})</span></div>
+        <div style="font-family:'Courier New',monospace;font-size:0.9rem;font-weight:700;color:${color}">${_fmtTipEuro(amount)}€</div>
+      </div>`;
+  html += `</div>
+  <div style="background:var(--card);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden">
+    <div id="yearSummaryHead" onclick="toggleYearSummary()"${_KBD_BTN} aria-expanded="${open}" style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;user-select:none">
+      <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">💰 Total ${y} <span style="letter-spacing:0">(✂️ ${yearCuts})</span></div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <div style="font-family:var(--font-display);font-size:1.2rem;color:var(--green);font-weight:700">${_fmtTipEuro(yearTotal)}€</div>
+        <span id="yearSummaryArrow" style="color:var(--text3);font-size:0.8rem;transition:transform 0.2s;display:inline-block;transform:rotate(${open ? 180 : 0}deg)">▼</span>
+      </div>
+    </div>
+    <div id="yearSummary" style="display:${open ? 'block' : 'none'};border-top:1px solid var(--border);padding:10px 16px 14px;background:var(--bg3)">
+      ${row('✂️ Cortes normales', yb.nNormal, yb.normal, 'var(--text)')}
+      ${row('🕐 Fuera de horario', yb.nOOH, yb.ooh, 'var(--blue)')}
+      ${row('💸 Multas cobradas', yb.nFines, yb.fines, 'var(--red)')}
+      ${row('🎁 Propinas', yb.nTips, yb.tips, 'var(--green)', true)}
+    </div>
+  </div>`;
+  return html;
+}
+
+// Desplegable del resumen del año. El estado va en bookState para que no se cierre al sincronizar.
+function toggleYearSummary() {
+  const open = bookState.yearSummaryOpen = !bookState.yearSummaryOpen;
+  document.getElementById('yearSummary').style.display = open ? 'block' : 'none';
+  document.getElementById('yearSummaryArrow').style.transform = 'rotate(' + (open ? 180 : 0) + 'deg)';
+  document.getElementById('yearSummaryHead').setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function toggleYearView() {
+  if (!APP.isAdmin) return;
+  bookState.yearView = !bookState.yearView;
+  renderBookStep();
+}
+
+function yearNav(dir) {
+  bookState.calYear += dir;
+  renderBookStep();
+}
+
+function openMonthFromYear(m) {
+  bookState.calMonth = m;
+  bookState.yearView = false;
+  renderBookStep();
 }
 
 function calNav(dir) {
@@ -6579,7 +6749,8 @@ function confirmCancelAppt(id) {
     const _adminCancelName = getAdminName(appt.clientId, _adminCancelCl ? _adminCancelCl.phone : '') || appt.clientName;
     addNotif('admin', `🚫 Has cancelado la cita de <strong>${_adminCancelName}</strong> — ${formatDateHuman(appt.date)} a las ${appt.time}.`, 'cancel');
     // Also notify waitlist — a slot just freed up
-    notifyWaitlist(appt.date);
+    // FIX: salvo si se cancela al bloquear esa hora (doBlockSlot): no queda libre para reservar.
+    if (!(APP.db.blockedSlots || []).includes(appt.date + '|' + appt.time)) notifyWaitlist(appt.date);
   }
 
   saveDB();
@@ -6709,10 +6880,11 @@ function confirmDoneAppt(id) {
   // Revalidar tras el modal: la cita pudo cancelarse/cerrarse (sync de 5s o bucle de
   // retrasos) mientras el diálogo estaba abierto — mismo criterio que lateCheckAnswer().
   if (!['pending','confirmed'].includes(appt.status)) { showToast('Esta cita ya no está activa', 'info'); navigate('appointments'); return; }
+  _syncBookedPrices(); // antes de cerrarla: registrar el precio vigente, el mismo que se muestra
   appt.status = 'done';
   // Store amount paid for earnings tracking.
-  // FIX: use appt.bookedPrice (saved at booking time) so that a later price change
-  // does not retroactively alter historical earnings. Fall back to getEffectivePrice()
+  // FIX: use appt.bookedPrice (kept up to date by _syncBookedPrices() while the appointment is
+  // active) so that a later price change does not retroactively alter historical earnings. Fall back to getEffectivePrice()
   // only for appointments booked before this field was introduced.
   const client = APP.db.clients.find(c => c.id === appt.clientId);
   const isOOH = appt.note && appt.note.includes('Fuera de horario');
@@ -8286,6 +8458,7 @@ function _confirmRegisterTip() {
   // con "amt < 1" una propina de 0,25 € se rechazaba como importe no válido.
   if (!(amt > 0)) { showToast('Introduce un importe válido', 'error'); return; }
   if (!dt) { showToast('Introduce una fecha', 'error'); return; }
+  _saveRegTipState(); // FIX: "Atrás" vuelve a pintar el formulario desde este estado; sin guardarlo se perdían importe y fecha
   var dtFmt = dt.split('-').reverse().join('/');
   var cl = clientId ? APP.db.clients.find(c => c.id === clientId) : null;
   var clName = cl ? (getAdminName(cl.id, cl.phone) || cl.name) : null;
@@ -8697,6 +8870,8 @@ function liftIndefiniteClosure() {
 
 function doLiftIndefiniteClosure() {
   APP.db.indefiniteClosure = false;
+  // Quitar el cartel de "cerrada" del Inicio de los clientes (no el de un cierre por fechas).
+  APP.db.alerts = (APP.db.alerts || []).filter(a => a.type !== 'CIERRE' || a.byDates);
   addNotif('admin', '🔓 Cierre indefinido levantado. La barbería está abierta de nuevo.', '', '', false);
   APP.db.clients.forEach(c => {
     addNotif(c.id, '🔓 La barbería ha vuelto a abrir. ¡Ya puedes reservar tu cita!', '', '', false);
@@ -9002,6 +9177,7 @@ function doPublishAlert() {
     } else {
       APP.db.cutPriceTemp = null;
     }
+    _syncBookedPrices();
 
     const autoMsg = `El precio del corte ha cambiado a <strong>${newPrice}€</strong>${durMsg}.`;
     addAlertBroadcast('PRECIO', autoMsg);
@@ -9077,7 +9253,8 @@ function doPublishAlert() {
     return;
   }
 
-  if (type === 'CIERRE' && closureState.from && closureState.to) {
+  const _closureByDates = type === 'CIERRE' && !!(closureState.from && closureState.to);
+  if (_closureByDates) {
     // Cancel all appointments in range and block days
     const affected = APP.db.appointments.filter(a =>
       a.date >= closureState.from && a.date <= closureState.to && ['pending','confirmed'].includes(a.status)
@@ -9133,6 +9310,7 @@ function doPublishAlert() {
   }
 
   addAlertBroadcast(type, msg);
+  if (_closureByDates) APP.db.alerts[0].byDates = true; // "Reabrir" no debe quitar este cartel
   saveDB(); // FIX arreglo-3: un solo guardado al final de doPublishAlert
   showToast('Alerta publicada 📢', 'success');
   navigate('admin');
@@ -9334,6 +9512,8 @@ function startLateCheckLoop() {
   const _runLateCheck = () => {
     if (!APP.isAdmin) return;
     const today = todayStr();
+    // Citas reservadas con un precio que ya no es el vigente (solo con datos ya sincronizados)
+    if (_lastRemoteUpdatedAt && _syncBookedPrices()) saveDB();
 
     APP.db.appointments.forEach(appt => {
       if (appt.date !== today) return;
@@ -9352,6 +9532,9 @@ function startLateCheckLoop() {
       // FIX: solo auto-marcar como done si la cita sigue en pending/confirmed Y el overlay
       // no está abierto para esta cita (el admin puede estar respondiendo en este momento).
       if (minsSince >= 15) {
+        // FIX: con la copia local aún sin sincronizar la cita puede estar ya cancelada en el servidor;
+        // se espera a la primera sincronización (este bucle se repite cada 10s).
+        if (!_lastRemoteUpdatedAt) return;
         if (!alreadyTriggered) {
           APP.db.lateChecks.push({ apptId: appt.id, triggered: true });
         }
@@ -9625,8 +9808,8 @@ function startRealTimeSync() {
               const rc = remoteClientsById.get(lc.id);
               if (!rc) return lc;
               const merged2 = { ...lc };
-              if (lc.pendingFine && rc.pendingFine && (rc.fineAmount || 0) > (merged2.fineAmount || 0)) {
-                merged2.fineAmount = rc.fineAmount;
+              if (lc.pendingFine && rc.pendingFine) {
+                merged2.fineAmount = _mergedFineAmount(lc, rc);
               }
               // FIX: si local NO tiene la multa pero remoto sí, y no se ha cancelado/aprobado
               // explícitamente en esta sesión, este dispositivo aún no la había recibido —
@@ -9732,6 +9915,9 @@ function startRealTimeSync() {
           const stillExists = APP.db.clients && APP.db.clients.find(c => c.id === APP.currentUser.id);
           // Skip kick-out for viewer — '_viewer' is not a real client entry
           if (!stillExists && APP.db.clients && APP.db.adminPin && APP.currentUser.id !== '_viewer') {
+            // FIX: en "Ver perfil" el borrado es el cliente que se estaba viendo, no quien usa la app:
+            // volver al panel en vez de borrar la sesión guardada del barbero.
+            if (APP._adminSession) { restoreAdminSession(); return; }
             clearSession();
             APP.currentUser = null;
             showScreen('screen-login');
@@ -9862,7 +10048,14 @@ function startReminderLoop() {
   checkDailyReset();
 }
 
+let _reminderRetryTimer = null;
 function check24hReminders() {
+  // FIX: con la copia local aún sin sincronizar la cita puede estar cancelada o cambiada de hora:
+  // reintentar en 5s, cuando ya se hayan recibido los datos del servidor.
+  if (!_lastRemoteUpdatedAt) {
+    if (!_reminderRetryTimer) _reminderRetryTimer = setTimeout(() => { _reminderRetryTimer = null; check24hReminders(); }, 5000);
+    return;
+  }
   const now = new Date();
   let changed = false;
   APP.db.appointments.forEach(appt => {
@@ -9907,6 +10100,7 @@ function checkDailyReset() {
         if (_lastSyncedIds) {
           _beforeCleanup.forEach(a => { if (!APP.db.appointments.includes(a)) _lastSyncedIds.appointments.delete(a.id); });
         }
+        if (APP.db.appointments.length !== _beforeCleanup.length) _apptsTrimmedLocally = true;
         // No llamamos saveDB() — solo limpieza en memoria para esta sesión
       }
     }
@@ -9917,6 +10111,9 @@ function checkDailyReset() {
   if (lastResetDB === today) return; // already reset today (synced across devices via Supabase)
   // Don't run reset if DB is not yet loaded (no admin pin means empty DB)
   if (!APP.db.adminPin) return;
+  // FIX: tampoco con una copia local aún sin sincronizar: archivaba como realizada (con su importe)
+  // una cita de ayer que en el servidor ya estaba cancelada. Se reintenta cada minuto.
+  if (!_lastRemoteUpdatedAt) return;
   // FIX: Extra guard — don't run if clients array is missing/empty on fresh init
   // This prevents archiving 0 appointments and writing a stale lastDailyReset to Supabase
   if (!Array.isArray(APP.db.clients)) return;
@@ -10037,6 +10234,8 @@ function checkDailyReset() {
 function checkOOHAutoReject() {
   // FIX: guard against running before DB is loaded
   if (!APP.db.adminPin || !Array.isArray(APP.db.oohRequests)) return;
+  // FIX: ni con una copia local aún sin sincronizar (la solicitud puede estar ya resuelta en el servidor).
+  if (!_lastRemoteUpdatedAt) return;
   const now = new Date();
   let changed = false;
   APP.db.oohRequests.forEach(req => {
@@ -10073,6 +10272,8 @@ function getSwapHoursLeft(req) {
 function checkSwapAutoReject() {
   // FIX: guard against running before DB is loaded
   if (!APP.db.adminPin || !Array.isArray(APP.db.swapRequests)) return;
+  // FIX: ni con una copia local aún sin sincronizar (la solicitud puede estar ya resuelta en el servidor).
+  if (!_lastRemoteUpdatedAt) return;
   let changed = false;
 
   // FIX auto-sanado: repara solicitudes de swap "pendientes" que quedaron obsoletas por una
@@ -10928,12 +11129,33 @@ function uid() {
 // Cleans up an expired cutPriceTemp period and saves.
 // Called separately so getEffectivePrice remains a pure read function.
 function _cleanupExpiredTempPrice() {
+  // FIX: no con una copia local aún sin sincronizar: revertía en el servidor un precio más nuevo.
+  // (getEffectivePrice() ya ignora por sí sola un período caducado.)
+  if (!_lastRemoteUpdatedAt) return;
   const tmp = APP.db.cutPriceTemp;
   if (tmp && tmp.startDate && tmp.endDate && todayStr() > tmp.endDate) {
     APP.db.cutPrice = tmp.originalPrice || 10;
     APP.db.cutPriceTemp = null;
     saveDB();
   }
+}
+
+// Un cambio de precio se aplica también a las citas ya reservadas y aún activas (de hoy en adelante):
+// se registra el mismo precio que se muestra. Con un precio temporal solo cambian las de esas fechas
+// (lo decide getEffectivePrice según la fecha de la cita). Las citas cerradas o pasadas no se tocan.
+function _syncBookedPrices() {
+  const today = todayStr();
+  let changed = false;
+  (APP.db.appointments || []).forEach(a => {
+    if (a.date < today || !['pending','confirmed'].includes(a.status)) return;
+    const isOOH = !!(a.note && a.note.includes('Fuera de horario'));
+    const price = getEffectivePrice(a.date) + (isOOH ? 5 : 0);
+    if (a.bookedPrice === price) return;
+    a.bookedPrice = price;
+    if (isOOH) a.note = a.note.replace(/Fuera de horario \+\d+(?:[.,]\d+)?€/, 'Fuera de horario +' + price + '€');
+    changed = true;
+  });
+  return changed;
 }
 
 function getEffectivePrice(dateStr) {
