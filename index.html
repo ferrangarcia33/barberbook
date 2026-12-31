@@ -1835,7 +1835,7 @@ async function _restoreSyncBase(hadUnsynced) {
     }
   } catch(e) {}
 }
-const _SPECIAL_MERGE_KEYS = new Set(['appointments','notifications','oohRequests','swapRequests','pushSubscriptions','blockedDays','clients','finesPaidStandalone','tipsStandalone','cancelWaitlist']);
+const _SPECIAL_MERGE_KEYS = new Set(['appointments','notifications','oohRequests','swapRequests','pushSubscriptions','blockedDays','clients','finesPaidStandalone','tipsStandalone','cancelWaitlist','cancelledLog']);
 function _snapshotSyncedData(db) {
   const m = new Map();
   if (db && typeof db === 'object') {
@@ -2265,7 +2265,7 @@ async function _pushDBToSupabase() {
         // La app nunca borra entradas de estas listas, así que unir no resucita nada.
         // Para una misma entrada: si la local no ha cambiado desde la última sincronización,
         // gana la remota (p.ej. un importe corregido en otro sitio); si no, gana la local.
-        ['finesPaidStandalone', 'tipsStandalone'].forEach(k => {
+        ['finesPaidStandalone', 'tipsStandalone', 'cancelledLog'].forEach(k => {
           if (!Array.isArray(remoteData[k])) return;
           const loc = Array.isArray(APP.db[k]) ? APP.db[k] : [];
           let baseArr = null;
@@ -4626,6 +4626,7 @@ function renderCalendar() {
         </div>
       </div>
     </div>`;
+    html += _renderMonthEstimate(y, m, earnedThisMonth);
   }
 
   if (!APP.isAdmin && !APP.isViewer && !APP.db.indefiniteClosure) {
@@ -4665,10 +4666,13 @@ function renderCalendar() {
 // multas cobradas aparte y propinas.
 // =============================================
 function _monthEarnings(y, m) {
+  return _periodEarnings(ds => { if (!ds) return false; const d = parseDate(ds); return d.getFullYear() === y && d.getMonth() === m; });
+}
+
+function _periodEarnings(inMonth) {
   let total = 0, cuts = 0;
   // Desglose con los mismos apartados que "Dinero ganado este mes" (lo usa el resumen del año)
   const b = { normal: 0, nNormal: 0, ooh: 0, nOOH: 0, fines: 0, nFines: 0, tips: 0, nTips: 0 };
-  const inMonth = ds => { if (!ds) return false; const d = parseDate(ds); return d.getFullYear() === y && d.getMonth() === m; };
   const addCut = x => {
     const isOOH = !!(x.note && x.note.includes('Fuera de horario'));
     const bd = _moneyCutBreakdown(isOOH, x.amountPaid, x.bookedPrice, x.note, x.date);
@@ -4740,6 +4744,122 @@ function _renderYearEarnings() {
     </div>
   </div>`;
   return html;
+}
+
+// =============================================
+// DINERO ESTIMADO (solo barbero): citas activas de hoy en adelante, al precio que se registrará.
+// =============================================
+// Multa pendiente de cada cliente → id de su próxima cita activa (se cobra una sola vez).
+function _fineByAppt() {
+  const today = todayStr(), next = new Map(), out = new Map();
+  (APP.db.appointments || []).forEach(a => {
+    if (a.date < today || !['pending','confirmed'].includes(a.status)) return;
+    const n = next.get(a.clientId);
+    if (!n || (a.date + a.time) < (n.date + n.time)) next.set(a.clientId, a);
+  });
+  (APP.db.clients || []).forEach(c => {
+    if (c.pendingFine && next.has(c.id)) out.set(next.get(c.id).id, c.fineAmount || 5);
+  });
+  return out;
+}
+function _apptDisplayName(a) {
+  const cl = APP.db.clients.find(c => c.id === a.clientId);
+  return getAdminName(a.clientId, cl ? cl.phone : '') || a.clientName || '';
+}
+function _estimatedAppts(inPeriod) {
+  const today = todayStr(), fines = _fineByAppt();
+  return (APP.db.appointments || [])
+    .filter(a => a.date >= today && ['pending','confirmed'].includes(a.status) && inPeriod(a.date))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time))
+    .map(a => {
+      const ooh = !!(a.note && a.note.includes('Fuera de horario'));
+      const price = getEffectivePrice(a.date) + (ooh ? 5 : 0), fine = fines.get(a.id) || 0;
+      return { a, ooh, price, fine, total: price + fine };
+    });
+}
+
+// "60/80€": ganado hasta ahora / total previsto.
+function _earnedOf(earned, total) {
+  return `<span style="color:var(--green)">${_fmtTipEuro(earned)}</span><span style="color:var(--text3)">/</span>${_fmtTipEuro(total)}€`;
+}
+
+// Debajo de "Dinero ganado este mes". Sin citas pendientes en ese mes no se muestra.
+function _renderMonthEstimate(y, m, earned) {
+  const list = _estimatedAppts(ds => { const d = parseDate(ds); return d.getFullYear() === y && d.getMonth() === m; });
+  if (!list.length) return '';
+  const pend = list.reduce((s, x) => s + x.total, 0);
+  const open = !!bookState.estimateOpen;
+  const line = (label, amount, color) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:0.82rem;color:${color}">
+      <span>${label}</span><span style="font-family:'Courier New',monospace;font-size:0.9rem;font-weight:700">${_fmtTipEuro(amount)}€</span></div>`;
+  return `<div style="margin-top:10px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden">
+    <div id="monthEstimateHead" onclick="toggleMonthEstimate()"${_KBD_BTN} aria-expanded="${open}" style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;user-select:none">
+      <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">🔮 Dinero estimado este mes</div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <div style="font-family:var(--font-display);font-size:1.2rem;color:var(--gold);font-weight:700;white-space:nowrap">${_earnedOf(earned, earned + pend)}</div>
+        <span id="monthEstimateArrow" style="color:var(--text3);font-size:0.8rem;transition:transform 0.2s;display:inline-block;transform:rotate(${open ? 180 : 0}deg)">▼</span>
+      </div>
+    </div>
+    <div id="monthEstimate" style="display:${open ? 'block' : 'none'};border-top:1px solid var(--border);padding:10px 16px 14px;background:var(--bg3)">
+      ${line('💰 Ya ganado', earned, 'var(--green)')}
+      ${line(`📅 Por cobrar <span style="opacity:0.7;font-family:'Courier New',monospace;font-size:0.75rem">(${list.length})</span>`, pend, 'var(--gold)')}
+      <div style="max-height:45vh;overflow-y:auto;margin-top:6px">
+        ${list.map(x => `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--border)">
+          <div style="min-width:0">
+            <div style="font-size:0.84rem;font-weight:600;color:var(--text)">${escHtml(_apptDisplayName(x.a))}</div>
+            <div style="font-size:0.72rem;color:var(--text3)">${formatDateHuman(x.a.date)} · ${x.a.time}</div>
+            ${x.ooh ? `<span style="font-size:0.7rem;color:var(--blue);margin-right:8px">🕐 Fuera de horario</span>` : ''}${x.fine ? `<span style="font-size:0.7rem;color:var(--red)">💸 Multa +${_fmtTipEuro(x.fine)}€</span>` : ''}
+          </div>
+          <div style="font-family:'Courier New',monospace;font-size:0.88rem;font-weight:700;color:var(--text);white-space:nowrap">${_fmtTipEuro(x.total)}€</div>
+        </div>`).join('')}
+      </div>
+    </div>
+  </div>`;
+}
+function toggleMonthEstimate() {
+  const open = bookState.estimateOpen = !bookState.estimateOpen; // en bookState: no se cierra al sincronizar
+  document.getElementById('monthEstimate').style.display = open ? 'block' : 'none';
+  document.getElementById('monthEstimateArrow').style.transform = 'rotate(' + (open ? 180 : 0) + 'deg)';
+  document.getElementById('monthEstimateHead').setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+// Al final de la Agenda de un día: "Dinero estimado" mientras queden citas por hacer y "Dinero
+// ganado" cuando el día ha terminado (día pasado, u hoy sin citas pendientes).
+function _renderDayMoney(dateStr) {
+  if (!APP.isAdmin) return '';
+  const today = todayStr(), inDay = ds => ds === dateStr;
+  const e = _periodEarnings(inDay), b = e.b;
+  const est = _estimatedAppts(inDay);
+  const cancelled = (APP.db.appointments || []).filter(a => a.date === dateStr && a.status === 'cancelled');
+  const seen = new Set(cancelled.map(a => a.id));
+  (APP.db.cancelledLog || []).forEach(x => { if (x.date === dateStr && !seen.has(x.id)) cancelled.push(x); });
+  const noShow = (APP.db.appointments || []).filter(a => a.date === dateStr && a.status === 'no-show');
+  const seenNS = new Set(noShow.map(a => a.id));
+  (APP.db.clients || []).forEach(c => (c.cutHistory || []).forEach(h => {
+    if (h && h.date === dateStr && h.status === 'no-show' && !seenNS.has(h.apptId)) noShow.push({ clientId: c.id, clientName: c.name, time: h.time });
+  }));
+  const nDone = b.nNormal + b.nOOH + b.nFines + b.nTips + noShow.length;
+  const ended = dateStr < today || (dateStr === today && !est.length && nDone > 0);
+  const sum = (f, k) => est.filter(f).reduce((t, x) => t + x[k], 0);
+  const nEstOOH = est.filter(x => x.ooh).length, nEstFine = est.filter(x => x.fine).length;
+  const total = e.total + sum(() => true, 'total');
+  const row = (label, n, amount, color) => !n ? '' : `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-top:1px solid var(--border);color:${color}">
+      <div style="font-size:0.82rem">${label} <span style="opacity:0.7;font-family:'Courier New',monospace;font-size:0.75rem">(${n})</span></div>
+      <div style="font-family:'Courier New',monospace;font-size:0.9rem;font-weight:700">${_fmtTipEuro(amount)}€</div>
+    </div>`;
+  const names = l => `<span style="font-size:0.72rem;opacity:0.8">— ${l.slice().sort((p, q) => (p.time || '').localeCompare(q.time || '')).map(a => escHtml(_apptDisplayName(a)) + ' ' + (a.time || '')).join(', ')}</span>`;
+  return `<div id="dayMoney" style="margin-top:24px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px 16px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:8px">
+      <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">${ended ? '💰 Dinero ganado' : '🔮 Dinero estimado'}</div>
+      <div style="font-family:var(--font-display);font-size:1.2rem;font-weight:700;white-space:nowrap;color:${ended ? 'var(--green)' : 'var(--gold)'}">${_earnedOf(e.total, total)}</div>
+    </div>
+    ${row('✂️ Cortes normales', b.nNormal + est.length - nEstOOH, b.normal + sum(x => !x.ooh, 'price'), 'var(--text)')}
+    ${row('🕐 Fuera de horario', b.nOOH + nEstOOH, b.ooh + sum(x => x.ooh, 'price'), 'var(--blue)')}
+    ${row('💸 Multas cobradas', b.nFines, b.fines, 'var(--red)')}
+    ${row('💸 Multas por cobrar', nEstFine, sum(() => true, 'fine'), 'var(--red)')}
+    ${row('🎁 Propinas', b.nTips, b.tips, 'var(--green)')}
+    ${cancelled.length ? row('❌ Canceladas ' + names(cancelled), cancelled.length, 0, 'var(--text3)') : ''}
+    ${noShow.length ? row('🚫 No se presentaron ' + names(noShow), noShow.length, 0, 'var(--text3)') : ''}
+  </div>`;
 }
 
 // Desplegable del resumen del año. El estado va en bookState para que no se cierre al sincronizar.
@@ -4857,6 +4977,7 @@ function renderAdminAgenda() {
       html += `</div>`;
     }
     html += `<button class="btn btn-ghost" style="margin-top:8px;border-color:var(--border2);color:var(--text2)" onclick="bookState.step=1;bookState.date=null;bookState.calYear=new Date().getFullYear();bookState.calMonth=new Date().getMonth();renderBookStep()">📅 Volver al calendario</button>`;
+    html += _renderDayMoney(dateStr);
     return html;
   }
 
@@ -4976,6 +5097,7 @@ function renderAdminAgenda() {
   } else {
     if (!_viewerMode && dateStr >= todayD) html += `<div style="margin-top:40px;border-top:1px solid var(--border);padding-top:12px"><button class="btn btn-ghost" style="border-color:var(--red);color:var(--red)" onclick="cancelFullDay('${dateStr}')">🚫 Cancelar todas las citas de este día</button></div>`;
   }
+  html += _renderDayMoney(dateStr);
   return html;
 }
 
@@ -6184,6 +6306,17 @@ function renderAppointments() {
   return html;
 }
 
+// Multa pendiente del cliente, en pequeño, en su próxima cita (o en la de hoy ya cerrada si no tiene otra).
+function _apptFineTag(a) {
+  if (!APP.isAdmin) return '';
+  const c = APP.db.clients.find(x => x.id === a.clientId);
+  if (!c || !c.pendingFine) return '';
+  const map = _fineByAppt();
+  const hasNext = APP.db.appointments.some(x => x.clientId === c.id && map.has(x.id));
+  if (hasNext ? !map.has(a.id) : ['pending','confirmed'].includes(a.status)) return '';
+  return `<div class="appt-fine" style="font-size:0.7rem;color:var(--red);margin-top:2px">💸 Multa pendiente: ${_fmtTipEuro(c.fineAmount || 5)}€</div>`;
+}
+
 function apptCard(a, isPast=false) {
   const d = parseDate(a.date);
   const weekDaysShort = ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
@@ -6235,6 +6368,7 @@ function apptCard(a, isPast=false) {
     <div class="appt-info">
       <div class="appt-time">🕐 ${a.time} · ${APP.db.slotDuration || 45}min${a.note && a.note.includes('Fuera de horario') ? ' · <span style="color:var(--blue);font-size:0.7rem;font-weight:700;letter-spacing:0.04em">🕐 FH</span>' : ''}</div>
       <div class="appt-client">${APP.isAdmin ? (function(){const cl=APP.db.clients.find(c=>c.id===a.clientId);return escHtml(getAdminName(a.clientId,cl?cl.phone:'')||a.clientName);})() : `<span class="pill ${statusMap[a.status]||'pill-gray'}">${statusLabel[a.status]||a.status}</span>`}</div>
+      ${_apptFineTag(a)}
       ${APP.isAdmin ? (function() {
         var pillClass = statusMap[a.status] || 'pill-gray';
         var pillLabel = statusLabel[a.status] || a.status;
@@ -10176,6 +10310,13 @@ function checkDailyReset() {
         client.totalCuts = client.cutHistory.filter(h => h.status !== "no-show").length;
       }
     }
+  });
+
+  // Guardar las canceladas antes de quitarlas, para el resumen de dinero del día (_renderDayMoney).
+  APP.db.appointments.forEach(a => {
+    if (a.date >= today || a.status !== 'cancelled') return;
+    if (!Array.isArray(APP.db.cancelledLog)) APP.db.cancelledLog = [];
+    if (!APP.db.cancelledLog.some(x => x.id === a.id)) APP.db.cancelledLog.push({ id: a.id, clientId: a.clientId, clientName: a.clientName, date: a.date, time: a.time });
   });
 
   // Remove past done/late/no-show/cancelled from appointments (keep future + ALL of today)
