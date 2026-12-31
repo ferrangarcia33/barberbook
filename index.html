@@ -4793,23 +4793,23 @@ function _renderMonthEstimate(y, m, earned) {
       <span>${label}</span><span style="font-family:'Courier New',monospace;font-size:0.9rem;font-weight:700">${_fmtTipEuro(amount)}€</span></div>`;
   return `<div style="margin-top:10px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden">
     <div id="monthEstimateHead" onclick="toggleMonthEstimate()"${_KBD_BTN} aria-expanded="${open}" style="padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;user-select:none">
-      <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">🔮 Dinero estimado este mes</div>
+      <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">💶 Dinero estimado este mes</div>
       <div style="display:flex;align-items:center;gap:10px">
         <div style="font-family:var(--font-display);font-size:1.2rem;color:var(--gold);font-weight:700;white-space:nowrap">${_earnedOf(earned, earned + pend)}</div>
         <span id="monthEstimateArrow" style="color:var(--text3);font-size:0.8rem;transition:transform 0.2s;display:inline-block;transform:rotate(${open ? 180 : 0}deg)">▼</span>
       </div>
     </div>
-    <div id="monthEstimate" style="display:${open ? 'block' : 'none'};border-top:1px solid var(--border);padding:10px 16px 14px;background:var(--bg3)">
+    <div id="monthEstimate" style="display:${open ? 'block' : 'none'};border-top:1px solid var(--border);padding:10px 16px 14px;background:var(--bg2)">
       ${line('💰 Ya ganado', earned, 'var(--green)')}
       ${line(`📅 Por cobrar <span style="opacity:0.7;font-family:'Courier New',monospace;font-size:0.75rem">(${list.length})</span>`, pend, 'var(--gold)')}
-      <div style="max-height:45vh;overflow-y:auto;margin-top:6px">
-        ${list.map(x => `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--border)">
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow-y:auto;margin-top:12px">
+        ${list.map(x => `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-shrink:0;padding:8px 10px;background:var(--bg3);border:1px solid var(--border);border-radius:8px">
           <div style="min-width:0">
-            <div style="font-size:0.84rem;font-weight:600;color:var(--text)">${escHtml(_apptDisplayName(x.a))}</div>
-            <div style="font-size:0.72rem;color:var(--text3)">${formatDateHuman(x.a.date)} · ${x.a.time}</div>
+            <div style="font-size:0.88rem;font-weight:600;color:var(--text)">${escHtml(_apptDisplayName(x.a))}</div>
+            <div style="font-size:0.75rem;color:var(--text3)">${formatDateHuman(x.a.date)} · ${x.a.time}</div>
             ${x.ooh ? `<span style="font-size:0.7rem;color:var(--blue);margin-right:8px">🕐 Fuera de horario</span>` : ''}${x.fine ? `<span style="font-size:0.7rem;color:var(--red)">💸 Multa +${_fmtTipEuro(x.fine)}€</span>` : ''}
           </div>
-          <div style="font-family:'Courier New',monospace;font-size:0.88rem;font-weight:700;color:var(--text);white-space:nowrap">${_fmtTipEuro(x.total)}€</div>
+          <div style="font-family:'Courier New',monospace;font-size:0.9rem;font-weight:700;color:var(--text);white-space:nowrap">${_fmtTipEuro(x.total)}€</div>
         </div>`).join('')}
       </div>
     </div>
@@ -4849,7 +4849,7 @@ function _renderDayMoney(dateStr) {
   const names = l => `<span style="font-size:0.72rem;opacity:0.8">— ${l.slice().sort((p, q) => (p.time || '').localeCompare(q.time || '')).map(a => escHtml(_apptDisplayName(a)) + ' ' + (a.time || '')).join(', ')}</span>`;
   return `<div id="dayMoney" style="margin-top:24px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px 16px">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:8px">
-      <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">${ended ? '💰 Dinero ganado' : '🔮 Dinero estimado'}</div>
+      <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">${ended ? '💰 Dinero ganado' : '💶 Dinero estimado'}</div>
       <div style="font-family:var(--font-display);font-size:1.2rem;font-weight:700;white-space:nowrap;color:${ended ? 'var(--green)' : 'var(--gold)'}">${_earnedOf(e.total, total)}</div>
     </div>
     ${row('✂️ Cortes normales', b.nNormal + est.length - nEstOOH, b.normal + sum(x => !x.ooh, 'price'), 'var(--text)')}
