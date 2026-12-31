@@ -1835,7 +1835,7 @@ async function _restoreSyncBase(hadUnsynced) {
     }
   } catch(e) {}
 }
-const _SPECIAL_MERGE_KEYS = new Set(['appointments','notifications','oohRequests','swapRequests','pushSubscriptions','blockedDays','clients','finesPaidStandalone','tipsStandalone','cancelWaitlist','cancelledLog']);
+const _SPECIAL_MERGE_KEYS = new Set(['appointments','notifications','oohRequests','swapRequests','pushSubscriptions','blockedDays','clients','finesPaidStandalone','tipsStandalone','cancelWaitlist']);
 function _snapshotSyncedData(db) {
   const m = new Map();
   if (db && typeof db === 'object') {
@@ -2265,7 +2265,7 @@ async function _pushDBToSupabase() {
         // La app nunca borra entradas de estas listas, así que unir no resucita nada.
         // Para una misma entrada: si la local no ha cambiado desde la última sincronización,
         // gana la remota (p.ej. un importe corregido en otro sitio); si no, gana la local.
-        ['finesPaidStandalone', 'tipsStandalone', 'cancelledLog'].forEach(k => {
+        ['finesPaidStandalone', 'tipsStandalone'].forEach(k => {
           if (!Array.isArray(remoteData[k])) return;
           const loc = Array.isArray(APP.db[k]) ? APP.db[k] : [];
           let baseArr = null;
@@ -4802,7 +4802,7 @@ function _renderMonthEstimate(y, m, earned) {
     <div id="monthEstimate" style="display:${open ? 'block' : 'none'};border-top:1px solid var(--border);padding:10px 16px 14px;background:var(--bg2)">
       ${line('💰 Ya ganado', earned, 'var(--green)')}
       ${line(`📅 Por cobrar <span style="opacity:0.7;font-family:'Courier New',monospace;font-size:0.75rem">(${list.length})</span>`, pend, 'var(--gold)')}
-      <div style="display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow-y:auto;margin-top:12px">
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px">
         ${list.map(x => `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-shrink:0;padding:8px 10px;background:var(--bg3);border:1px solid var(--border);border-radius:8px">
           <div style="min-width:0">
             <div style="font-size:0.88rem;font-weight:600;color:var(--text)">${escHtml(_apptDisplayName(x.a))}</div>
@@ -4829,9 +4829,6 @@ function _renderDayMoney(dateStr) {
   const today = todayStr(), inDay = ds => ds === dateStr;
   const e = _periodEarnings(inDay), b = e.b;
   const est = _estimatedAppts(inDay);
-  const cancelled = (APP.db.appointments || []).filter(a => a.date === dateStr && a.status === 'cancelled');
-  const seen = new Set(cancelled.map(a => a.id));
-  (APP.db.cancelledLog || []).forEach(x => { if (x.date === dateStr && !seen.has(x.id)) cancelled.push(x); });
   const noShow = (APP.db.appointments || []).filter(a => a.date === dateStr && a.status === 'no-show');
   const seenNS = new Set(noShow.map(a => a.id));
   (APP.db.clients || []).forEach(c => (c.cutHistory || []).forEach(h => {
@@ -4842,11 +4839,12 @@ function _renderDayMoney(dateStr) {
   const sum = (f, k) => est.filter(f).reduce((t, x) => t + x[k], 0);
   const nEstOOH = est.filter(x => x.ooh).length, nEstFine = est.filter(x => x.fine).length;
   const total = e.total + sum(() => true, 'total');
+  // Día bloqueado sin dinero: no se muestra nada.
+  if (!total && (APP.db.blockedDays || []).includes(dateStr)) return '';
   const row = (label, n, amount, color) => !n ? '' : `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-top:1px solid var(--border);color:${color}">
       <div style="font-size:0.82rem">${label} <span style="opacity:0.7;font-family:'Courier New',monospace;font-size:0.75rem">(${n})</span></div>
       <div style="font-family:'Courier New',monospace;font-size:0.9rem;font-weight:700">${_fmtTipEuro(amount)}€</div>
     </div>`;
-  const names = l => `<span style="font-size:0.72rem;opacity:0.8">— ${l.slice().sort((p, q) => (p.time || '').localeCompare(q.time || '')).map(a => escHtml(_apptDisplayName(a)) + ' ' + (a.time || '')).join(', ')}</span>`;
   return `<div id="dayMoney" style="margin-top:24px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px 16px">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:8px">
       <div style="font-size:0.7rem;letter-spacing:0.15em;text-transform:uppercase;color:var(--text3);font-family:var(--font-mono)">${ended ? '💰 Dinero ganado' : '💶 Dinero estimado'}</div>
@@ -4857,8 +4855,6 @@ function _renderDayMoney(dateStr) {
     ${row('💸 Multas cobradas', b.nFines, b.fines, 'var(--red)')}
     ${row('💸 Multas por cobrar', nEstFine, sum(() => true, 'fine'), 'var(--red)')}
     ${row('🎁 Propinas', b.nTips, b.tips, 'var(--green)')}
-    ${cancelled.length ? row('❌ Canceladas ' + names(cancelled), cancelled.length, 0, 'var(--text3)') : ''}
-    ${noShow.length ? row('🚫 No se presentaron ' + names(noShow), noShow.length, 0, 'var(--text3)') : ''}
   </div>`;
 }
 
@@ -10312,12 +10308,7 @@ function checkDailyReset() {
     }
   });
 
-  // Guardar las canceladas antes de quitarlas, para el resumen de dinero del día (_renderDayMoney).
-  APP.db.appointments.forEach(a => {
-    if (a.date >= today || a.status !== 'cancelled') return;
-    if (!Array.isArray(APP.db.cancelledLog)) APP.db.cancelledLog = [];
-    if (!APP.db.cancelledLog.some(x => x.id === a.id)) APP.db.cancelledLog.push({ id: a.id, clientId: a.clientId, clientName: a.clientName, date: a.date, time: a.time });
-  });
+  delete APP.db.cancelledLog; // registro de una versión anterior que ya no se usa
 
   // Remove past done/late/no-show/cancelled from appointments (keep future + ALL of today)
   // FIX: retener TODAS las citas de hoy (incluidas done/late/no-show) para que el admin
